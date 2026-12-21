@@ -1,53 +1,81 @@
-## Day 16: Gated DeltaProduct (Mistral 5 Linear Attention) From Scratch
+# Day 16: Mistral 5 Nano (`NemoChonk-95B-A7B`) — Gated DeltaProduct & Live A100 Benchmarks
 
-**Mistral 5's Gated DeltaProduct lets a fixed-size memory erase before writing — and make 3 chained edits per token — shrinking 1M-context memory by 44×.**
+Mistral AI + NVIDIA's **Mistral 5 ("NemoChonk")** family pushes 1-million-token context efficiency by replacing most KV-cache attention layers with **Gated DeltaProduct (GDP)** linear attention — a fixed-size recurrent "whiteboard" that erases before writing and chains **3 mini-edits per token**.
 
-### Why This Matters
+This repo contains:
+1. **From-scratch implementation (`gated_deltaproduct.py`) + 9/9 unit tests (`test_gdp.py`)** comparing Basic Linear Attention, Gated DeltaNet (`n_h=1`), and Mistral 5's Gated DeltaProduct (`n_h=3`).
+2. **Live NVIDIA A100-SXM4-40GB experiments** running **`NemoChonk-Nano-95B-A7B-Preview` (`UD-IQ2_XXS`, `24.9 GiB`)** via `llama.cpp`:
+   - Live CUDA VRAM proof (`8K` vs `64K` context)
+   - Live **`RULER`** long-context benchmark (`MK-NIAH` + `VT-Overwrite` across `4K → 16K → 32K`)
+   - Live **built-in MTP Speculative Decoding** (`n=2` vs `n=4` vs Baseline) across Code, Math, and Creative Prose
 
-Standard Attention saves a new Key and Value folder for every token. At 1,048,576 tokens, a 44-layer Transformer needs **176 GB** of KV cache for *one* user.
+---
 
-**Linear Attention** replaces that growing filing cabinet with one fixed-size whiteboard (a recurrent state). Memory stays constant forever — at 1K tokens or 1M tokens.
+## 1. From-Scratch Proof: Basic Linear vs. Delta Rule vs. Gated DeltaProduct
 
-The catch: basic Linear Attention only **adds** new values onto the board. Old facts never get erased, so repeated updates pile up into mush.
+Basic Linear Attention only **adds** new values onto its fixed whiteboard — so updating the same fact 10 times piles up to **`69.0`** instead of **`10.0`**.
 
-```
-Before (Basic Linear Attention — add only):
-  Slot 1 = 4  ──("now 9")──▶  4 + 9 = 13   (wrong! old 4 is stuck)
+Mistral 5's **Gated DeltaProduct** fixes this with three mechanisms:
+- **Gated (`alpha`):** whole-board fade/wipe dial (`0` to `1`) for topic switches.
+- **Delta (`beta`):** peek at the old value in a slot, subtract it, and write only the gap (`v - old`).
+- **Product (`n_h = 3`):** chain **3** erase-and-write edits on the same token so one heavy token can update 3 variables cleanly inside the **exact same memory size**.
 
-After (Delta Rule — erase before writing):
-  Slot 1 = 4  ──("now 9")──▶  4 + (9 - 4) = 9   (exact overwrite)
+![Experiment 1: 10 Overwrites](charts/graph1_overwrite.png)
 
-Mistral 5 (Gated DeltaProduct — whole-board gate + 3 chained edits/token):
-  One heavy token can wipe/fade the board (alpha) and cleanly update 3 slots at once,
-  using the exact same fixed-size memory.
-```
+![Experiment 2: 3 Variables in 1 Token](charts/graph2_product_3edits.png)
 
-### The 3 Experiments
+![Experiment 3: 1M Context Memory Scaling](charts/graph3_memory_1m.png)
 
-#### 1. Repeated Overwrites (Same Key Updated 10 Times)
-Basic Linear Attention piles up to **69.0** (true value = **10.0**). Delta Rule / Gated DeltaProduct tracks the ground truth with **0.000 error**.
+---
 
-![Experiment 1: Repeated Overwrites](charts/graph1_overwrite.png)
+## 2. Live A100-40GB Proof: `54.19 MiB` Flat Whiteboard vs. 8× 1-KV-Head Layers
 
-#### 2. One Heavy Token Updating 3 Slots at Once
-Gated DeltaNet gets **1** edit per token, so updating 3 variables at once leaves large errors (`avg 5.37–12.33`). Mistral 5's Gated DeltaProduct chains **3** edits per token (`n_h = 3`) and hits **0.000 error** on all 3 slots in the same memory size.
+Inspecting `NemoChonk-Nano-95B-A7B-Preview` (`40` layers, `512` routed experts, `10` active + `1` shared, `95.19 B` total params) live in `llama.cpp`:
+- **`32` layers** have **`0` KV heads** (pure Gated DeltaProduct recurrent state).
+- **`8` layers** have **`1` KV head** (`16:1` MQA) + a **Sparse Indexer (`top_k = 2048`)**.
 
-![Experiment 2: One Token Updating 3 Variables](charts/graph2_product_3edits.png)
+| Buffer in CUDA0 VRAM | 8K Context (`8,192`) | 64K Context (`65,536`, 8×) | Growth |
+|---|---:|---:|---:|
+| **32 GDP Whiteboards (`RS`, FP32)** | **`54.19 MiB`** | **`54.19 MiB`** | **`0.00 MiB` (Flat!)** |
+| **8× 1-KV-Head Cache (`KV`, FP16)** | `64.00 MiB` | `512.00 MiB` | `8.0×` |
+| **Sparse Indexer K-Cache (`top_k=2048`)** | `16.00 MiB` | `128.00 MiB` | `8.0×` |
+| **Total Context Memory** | **`134.19 MiB`** | **`694.19 MiB` (`0.68 GB`)** | `5.2×` |
 
-#### 3. Per-User Memory Scaling (1K → 1M Context, BF16)
-Mistral 5 Nano pairs **36 Gated DeltaProduct layers** (~14 MB total, flat forever) with **8 Sparse 1-KV-head (MQA) layers** for exact needle-in-a-haystack recall — dropping 1M-context memory from **176.0 GB** to **4.01 GB** (**44× smaller**).
+![Live A100 VRAM 8K vs 64K](charts/graph4_live_a100_vram.png)
 
-![Experiment 3: Per-User Memory Scaling](charts/graph3_memory_1m.png)
+---
 
-### The Trade-Off
+## 3. Live `RULER` Benchmark (`4K → 16K → 32K`) on A100-40GB
 
-Sliding-Window Hybrids (like Meta's 3:1 SWA) keep lossless local attention inside their last 2,048 tokens but hard-drop older tokens in 75% of layers. Gated DeltaProduct Hybrids keep a live compressed state across all 1M tokens at **2.7× less VRAM** (`4.01 GB` vs `11.06 GB`), relying on 8 Sparse 1-KV-head layers to cover exact verbatim recall.
+Even quantized to **2.06 bpw (`24.9 GiB`)**, Mistral 5 Nano scored **`12/12` (`100.0%`)** across Multi-Key Needle (`MK-NIAH`) and 4-hop Variable Tracking with Overwrite (`VT-Overwrite`) — with **nearly flat speed** across an **8×** jump in prompt length:
 
-### Try It
+| Context | `MK-NIAH` Acc | `VT-Overwrite` Acc | Avg Prefill (`tok/s`) | Avg Decode (`tok/s`) |
+|---:|---:|---:|---:|---:|
+| **4K (~4,000 toks)** | `100%` (2/2) | `100%` (2/2) | `1,826 t/s` | `92.7 t/s` |
+| **16K (~15,700 toks)** | `100%` (2/2) | `100%` (2/2) | `1,888 t/s` | `90.2 t/s` |
+| **32K (~31,200 toks)** | `100%` (2/2) | `100%` (2/2) | `1,846 t/s` | `87.5 t/s` (`-5.6%`) |
+
+![Live RULER Results](charts/graph5_ruler_live.png)
+
+---
+
+## 4. Live Built-In MTP Speculative Decoding on A100-40GB
+
+Loading Mistral 5 Nano's built-in Multi-Token Prediction head (`mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, `+2.54 GiB` VRAM) pushed a **95.2B** model to **`132.6 tok/s`** at `n=2`, while `n=4` showed the classic over-drafting slowdown on unpredictable creative prose:
+
+| Task | Baseline (`MTP OFF`) | `MTP n=2` (Sweet Spot) | `MTP n=4` (Over-drafting) |
+|---|---:|---:|---:|
+| **Code (Python)** | `98.5 t/s` | **`132.6 t/s` (`1.35×`, `73%` acc)** | `118.3 t/s` (`1.20×`, `50%` acc) |
+| **Math (Reasoning)** | `99.6 t/s` | **`126.6 t/s` (`1.27×`, `67%` acc)** | `113.7 t/s` (`1.14×`, `45%` acc) |
+| **Creative Prose** | `99.8 t/s` | **`118.7 t/s` (`1.19×`, `58%` acc)** | `94.3 t/s` (`0.94×`, `32%` acc) |
+
+![Live MTP Speculative Decoding](charts/graph6_mtp_live.png)
+
+---
+
+## Try It Locally
 
 ```bash
 python test_gdp.py
 python run_experiments.py
 ```
-
-*Question to think about:* When we load Mistral 5 Nano on a live GPU, how fast does its 6.7B active MoE + hybrid linear-attention cache decode compared to a dense model?
