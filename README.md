@@ -26,4 +26,4 @@ From-scratch **Gated DeltaProduct (GDP)** linear attention plus live **NVIDIA A1
 
 ## For Agents
 
-👉 Read **[AGENT_REPLICATE.md](./AGENT_REPLICATE.md)** for exact hardware prerequisites, install commands, local tests, chart scripts, and file layout.
+Read **[AGENT_REPLICATE.md](./AGENT_REPLICATE.md)** for exact hardware prerequisites, install commands, local tests, chart scripts, and file layout.
